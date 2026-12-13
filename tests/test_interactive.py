@@ -10,6 +10,7 @@ import threading
 import time
 
 import pytest
+import sys
 from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.keys import Keys
 from rich.console import Console
@@ -457,3 +458,82 @@ def test_the_terminal_names_a_session_after_its_first_exchange(tmp_path, monkeyp
     finally:
         srv.close()
     assert len(srv.requests) == 2
+
+
+@pytest.mark.parametrize("exit_keys", ["/quit\r", "/exit\r", "\x04"])
+def test_on_session_end_emits_once_on_terminal_exit_and_not_on_turn_end(tmp_path, exit_keys):
+    log_file = tmp_path / "hooks.jsonl"
+    hook_script = tmp_path / "log_hook.py"
+    hook_script.write_text(
+        f"import sys\nopen({str(log_file)!r}, 'a').write(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    cmd = f"{sys.executable} {hook_script}"
+    srv = FakeResponses([[say("Hello.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("hooks", {
+            "on_session_start": [cmd],
+            "on_session_end": [cmd],
+            "post_turn": [cmd],
+        })
+        d = session.create(tmp_path, interactive=True)
+        drv = Driver(d, tmp_path)
+        drv.turn("hi")
+        wait_until(
+            lambda: any(json.loads(line)["event"] == "post_turn" for line in log_file.read_text().splitlines()),
+            what="post_turn hook",
+        )
+        mid = [json.loads(line) for line in log_file.read_text().splitlines()]
+        assert not any(r["event"] == "on_session_end" for r in mid)
+        drv.send(exit_keys)
+        drv.thread.join(20)
+        drv._pipe.__exit__(None, None, None)
+        assert drv.rc == 0, f"exit code {drv.rc}"
+    finally:
+        srv.close()
+    records = [json.loads(line) for line in log_file.read_text().splitlines()]
+    ends = [r for r in records if r["event"] == "on_session_end"]
+    assert ends == [{"event": "on_session_end", "session": d.name, "cwd": str(tmp_path)}]
+
+
+def test_on_session_end_emits_before_new_session_start_on_new_and_resume(tmp_path, monkeypatch):
+    log_file = tmp_path / "hooks.jsonl"
+    hook_script = tmp_path / "log_hook.py"
+    hook_script.write_text(
+        f"import sys\nopen({str(log_file)!r}, 'a').write(sys.stdin.read())\n",
+        encoding="utf-8",
+    )
+    cmd = f"{sys.executable} {hook_script}"
+    srv = FakeResponses([[say("Hello.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("hooks", {
+            "on_session_start": [cmd],
+            "on_session_end": [cmd],
+        })
+        d1 = session.create(tmp_path, interactive=True)
+        drv = Driver(d1, tmp_path)
+        drv.turn("hi")
+        drv.send("/new\r")
+        wait_until(lambda: drv.app.dir != d1, what="/new session")
+        d2 = drv.app.dir
+        wait_until(lambda: drv.app.prompt.app.is_running, what="prompt after /new")
+        monkeypatch.setattr(drv.app, "select", lambda *a, **kw: 0)
+        drv.send("/resume\r")
+        wait_until(lambda: drv.app.dir != d2, what="/resume session")
+        d3 = drv.app.dir
+        drv.wait_idle()
+        drv.quit()
+    finally:
+        srv.close()
+    records = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert [(r["event"], r["session"]) for r in records] == [
+        ("on_session_start", d1.name),
+        ("on_session_end", d1.name),
+        ("on_session_start", d2.name),
+        ("on_session_end", d2.name),
+        ("on_session_start", d3.name),
+        ("on_session_end", d3.name),
+    ]
+    assert all(r["cwd"] == str(tmp_path) for r in records)
