@@ -542,13 +542,18 @@ def test_on_session_end_emits_before_new_session_start_on_new_and_resume(tmp_pat
 
 def test_on_session_end_emits_with_zero_turns_and_repeated_end_session_is_idempotent(tmp_path):
     log_file, cmd = _hook_cmd(tmp_path)
-    session.save_setting("hooks", {"on_session_start": [cmd], "on_session_end": [cmd]})
-    d = session.create(tmp_path, interactive=True)
-    drv = Driver(d, tmp_path)
-    drv.quit()
-    drv.app.end_session()
-    drv.app.end_session()
-    assert drv.rc == 0
+    srv = FakeResponses([])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("hooks", {"on_session_start": [cmd], "on_session_end": [cmd]})
+        d = session.create(tmp_path, interactive=True)
+        drv = Driver(d, tmp_path)
+        drv.quit()
+        drv.app.end_session()
+        drv.app.end_session()
+        assert drv.rc == 0
+    finally:
+        srv.close()
     records = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert records == [
         {"event": "on_session_start", "session": d.name, "cwd": str(tmp_path)},
@@ -558,23 +563,31 @@ def test_on_session_end_emits_with_zero_turns_and_repeated_end_session_is_idempo
 
 def test_on_session_end_not_emitted_when_resume_cancelled(tmp_path, monkeypatch):
     log_file, cmd = _hook_cmd(tmp_path)
-    session.save_setting("hooks", {"on_session_start": [cmd], "on_session_end": [cmd]})
-    session.create(tmp_path, interactive=True)
-    d = session.create(tmp_path, interactive=True)
-    drv = Driver(d, tmp_path)
-    called = threading.Event()
+    srv = FakeResponses([[say("Hello.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d_prev = session.create(tmp_path, interactive=True)
+        a = runtime.Agent(d_prev)
+        a.start()
+        a.submit("first task")
+        session.save_setting("hooks", {"on_session_start": [cmd], "on_session_end": [cmd]})
+        d = session.create(tmp_path, interactive=True)
+        drv = Driver(d, tmp_path)
+        called = threading.Event()
 
-    def cancel_select(*_a, **_kw):
-        called.set()
-        return None
+        def cancel_select(*_a, **_kw):
+            called.set()
+            return None
 
-    monkeypatch.setattr(drv.app, "select", cancel_select)
-    drv.send("/resume\r")
-    assert called.wait(10), "resume select was not called"
-    wait_until(lambda: drv.app.prompt.app.is_running, what="prompt after cancelled /resume")
-    mid = [json.loads(line) for line in log_file.read_text().splitlines()]
-    assert mid == [{"event": "on_session_start", "session": d.name, "cwd": str(tmp_path)}]
-    drv.quit()
+        monkeypatch.setattr(drv.app, "select", cancel_select)
+        drv.send("/resume\r")
+        assert called.wait(10), "resume select was not called"
+        wait_until(lambda: drv.app.prompt.app.is_running, what="prompt after cancelled /resume")
+        mid = [json.loads(line) for line in log_file.read_text().splitlines()]
+        assert mid == [{"event": "on_session_start", "session": d.name, "cwd": str(tmp_path)}]
+        drv.quit()
+    finally:
+        srv.close()
     records = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert records == [
         {"event": "on_session_start", "session": d.name, "cwd": str(tmp_path)},
@@ -600,7 +613,7 @@ def test_on_session_end_emits_once_when_quitting_during_active_turn(tmp_path):
             self.end_headers()
             self.wfile.write(b'event: response.created\ndata: {"type": "response.created", "response": {}}\n\n')
             self.wfile.flush()
-            hold.wait(30)
+            hold.wait(10)
 
     server, url = serve(Handler)
     try:
@@ -610,7 +623,10 @@ def test_on_session_end_emits_once_when_quitting_during_active_turn(tmp_path):
         drv = Driver(d, tmp_path)
         drv.send("think hard\r")
         wait_until(lambda: drv.app.busy and drv.app.agent._resp is not None, what="the open response")
-        drv.quit()
+        wait_until(lambda: drv.app.prompt.app.is_running, what="prompt while busy")
+        drv.send("/quit\r")
+        drv.thread.join(20)
+        drv._pipe.__exit__(None, None, None)
         assert drv.rc == 0
         assert not drv.app.busy
     finally:
@@ -630,16 +646,24 @@ def test_on_session_end_and_start_use_respective_cwds_on_cross_folder_resume(tmp
     dir_b = tmp_path / "dir_b"
     dir_a.mkdir()
     dir_b.mkdir()
-    session.save_setting("hooks", {"on_session_start": [cmd], "on_session_end": [cmd]})
-    d_a = session.create(dir_a, interactive=True)
-    d_b = session.create(dir_b, interactive=True)
-    drv = Driver(d_b, dir_b)
-    picks = iter([("all", None), 0])
-    monkeypatch.setattr(drv.app, "select", lambda *a, **kw: next(picks))
-    drv.send("/resume\r")
-    wait_until(lambda: drv.app.dir == d_a, what="resumed cross-folder session")
-    drv.wait_idle()
-    drv.quit()
+    srv = FakeResponses([[say("Hello.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d_a = session.create(dir_a, interactive=True)
+        a = runtime.Agent(d_a)
+        a.start()
+        a.submit("task in a")
+        session.save_setting("hooks", {"on_session_start": [cmd], "on_session_end": [cmd]})
+        d_b = session.create(dir_b, interactive=True)
+        drv = Driver(d_b, dir_b)
+        picks = iter([("all", None), 0])
+        monkeypatch.setattr(drv.app, "select", lambda *a, **kw: next(picks))
+        drv.send("/resume\r")
+        wait_until(lambda: drv.app.dir == d_a, what="resumed cross-folder session")
+        drv.wait_idle()
+        drv.quit()
+    finally:
+        srv.close()
     records = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert records == [
         {"event": "on_session_start", "session": d_b.name, "cwd": str(dir_b)},
