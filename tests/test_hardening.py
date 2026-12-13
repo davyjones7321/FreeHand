@@ -154,14 +154,18 @@ def test_a_blocking_hook_that_never_reads_stdin_returns_promptly_with_a_large_ev
 def test_on_session_end_hook_is_observational_and_receives_session_and_cwd(tmp_path, monkeypatch):
     assert "on_session_end" in hooks.EVENTS
     log_file = tmp_path / "end.jsonl"
-    script = tmp_path / "end_hook.py"
+    script_dir = tmp_path / "hook dir"
+    script_dir.mkdir()
+    script = script_dir / "end hook.py"
     script.write_text(
         f"import sys\nopen({str(log_file)!r}, 'a').write(sys.stdin.read())\nsys.exit(1)\n"
     )
+    cmd = (subprocess.list2cmdline([sys.executable, str(script)]) if os.name == "nt"
+           else shlex.join([sys.executable, str(script)]))
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.setattr(hooks, "configured",
-                        lambda event: [{"command": f"{sys.executable} {script}", "timeout_s": 5.0}]
+                        lambda event: [{"command": cmd, "timeout_s": 5.0}]
                         if event == "on_session_end" else [])
     assert hooks.run_event("on_session_end", {"session": "s1", "cwd": str(work)}, cwd=work, blocking=False) is None
     records = [json.loads(line) for line in log_file.read_text().splitlines()]
